@@ -610,6 +610,7 @@ html, body {
 const SERVER = 'http://localhost:5005';
 const SPOTIFY_POLL_MS = 5000;
 const STATUS_POLL_MS = 4000;
+const CONFIG_TIMEOUT_MS = 5000;   // per /presets attempt at startup; see fetchConfig()
 
 // Set true to print the last key / hardware-websocket event bottom-left; used to
 // identify the Car Thing's back button.
@@ -685,9 +686,20 @@ function cancelReturnToNowPlaying() {
 async function fetchConfig() {
   // Throws on failure so init() can retry — at boot the USB tunnel may not be
   // up yet, and "server unreachable" must not be read as "not configured".
-  const r = await fetch(SERVER + '/presets', { cache: 'no-store' });
-  if (!r.ok) throw new Error('presets HTTP ' + r.status);
-  STATE.config = await r.json();
+  //
+  // The timeout matters: Chromium's fetch never times out on its own, and a
+  // request sent while adb-watch is rebuilding the tunnel can be accepted by the
+  // device-side socket and then never answered. Without the abort, init() waits
+  // on that request forever and the screen stays on "Connecting to server…".
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), CONFIG_TIMEOUT_MS);
+  try {
+    const r = await fetch(SERVER + '/presets', { cache: 'no-store', signal: ctl.signal });
+    if (!r.ok) throw new Error('presets HTTP ' + r.status);
+    STATE.config = await r.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function fetchStatus() {
