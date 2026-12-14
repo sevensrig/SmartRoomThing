@@ -392,6 +392,20 @@ html, body {
 }
 
 /* Transient centre overlay (playlist PLAYING / ERROR, saved-preset flash). */
+/* Shown while the server holds no working Spotify token. Otherwise the clock
+ * just looks like "nothing playing" and the real fault is invisible. */
+#spotify-auth {
+  display: none;
+  position: absolute; left: 0; right: 0; bottom: 18px;
+  text-align: center;
+  font-size: 20px; letter-spacing: 1px;
+  color: #fff;
+  text-shadow: 0 0 4px rgba(0,0,0,0.8);
+  pointer-events: none;
+  z-index: 50;
+}
+#app.spotify-auth-lost #spotify-auth { display: block; }
+
 #toast {
   display: none;
   position: absolute; top: 50%; left: 50%;
@@ -597,6 +611,7 @@ html, body {
     </div>
   </div>
 
+  <div id="spotify-auth">SPOTIFY SIGN-IN EXPIRED · OPEN 127.0.0.1:5005/auth</div>
   <div id="toast"></div>
   <div id="message"><div id="message-text"></div></div>
   <div id="dbg"></div>
@@ -922,8 +937,14 @@ async function adjustVolume(delta) {
 async function pollSpotify() {
   try {
     const r = await fetch(SERVER + '/spotify/now-playing', { cache: 'no-store' });
+    // "no token" means Spotify refused the stored refresh token; every poll
+    // will fail until someone re-authorizes, so say so on screen.
+    let j = null;
+    try { j = await r.json(); } catch (e) {}
+    document.getElementById('app').classList.toggle(
+      'spotify-auth-lost', !!(j && j.error === 'no token'));
     if (!r.ok) return;
-    handleNowPlaying(await r.json());
+    handleNowPlaying(j);
   } catch (e) { console.error('spotify poll error', e); }
 }
 

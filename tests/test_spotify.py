@@ -1,4 +1,5 @@
 import io
+import json as _json
 import urllib.error
 
 import pytest
@@ -74,3 +75,85 @@ def test_now_playing_without_spotify_configured_is_empty(client):
 ])
 def test_art_proxy_is_not_an_open_relay(client, url):
     assert client.get("/spotify/art", query_string={"u": url}).status_code == 403
+
+
+# --- Refresh-token lifecycle ------------------------------------------------
+# Spotify can rotate the refresh token on any refresh and later revoke the old
+# one. A server that ignored the new token died with "invalid_grant: Refresh
+# token revoked" and showed nothing playing until someone re-authorized.
+
+
+@pytest.fixture
+def creds(server, monkeypatch):
+    """Configured Spotify credentials, restored afterwards."""
+    monkeypatch.setattr(server, "SPOTIFY_CLIENT_ID", "cid")
+    monkeypatch.setattr(server, "SPOTIFY_CLIENT_SECRET", "top-secret")
+    monkeypatch.setattr(server, "SPOTIFY_REFRESH_TOKEN", "old-refresh")
+    monkeypatch.setattr(server, "SPOTIFY_CONFIGURED", True)
+    monkeypatch.setitem(server.CONFIG, "spotify_refresh_token", "old-refresh")
+    monkeypatch.setattr(server, "_TOKEN_CACHE", {"access_token": None, "expires_at": 0.0})
+    return server
+
+
+def fake_token_endpoint(monkeypatch, server, payload, status=200):
+    calls = []
+
+    def fake_https(host, method, path, headers=None, body=None):
+        calls.append((host, path, body.decode()))
+        return status, {}, _json.dumps(payload).encode()
+
+    monkeypatch.setattr(server, "_https", fake_https)
+    return calls
+
+
+def saved_refresh_token(server):
+    with open(server.PRESETS_PATH) as f:
+        return _json.load(f)["spotify_refresh_token"]
+
+
+def test_rotated_refresh_token_is_adopted_and_saved(creds, monkeypatch):
+    server = creds
+    fake_token_endpoint(monkeypatch, server,
+                        {"access_token": "acc", "expires_in": 3600, "refresh_token": "new-refresh"})
+    assert server._spotify_access_token() == "acc"
+    assert server.SPOTIFY_REFRESH_TOKEN == "new-refresh"
+    assert saved_refresh_token(server) == "new-refresh"
+
+
+def test_refresh_without_rotation_keeps_the_token(creds, monkeypatch):
+    server = creds
+    fake_token_endpoint(monkeypatch, server, {"access_token": "acc", "expires_in": 3600})
+    assert server._spotify_access_token() == "acc"
+    assert server.SPOTIFY_REFRESH_TOKEN == "old-refresh"
+
+
+def test_auth_exchange_saves_the_new_refresh_token(creds, client, monkeypatch):
+    server = creds
+    calls = fake_token_endpoint(monkeypatch, server,
+                                {"access_token": "acc", "expires_in": 3600, "refresh_token": "fresh"})
+    r = client.post("/auth/exchange", json={"code": "the-code"})
+    assert r.get_json() == {"ok": True}
+    assert "grant_type=authorization_code" in calls[0][2]
+    assert "code=the-code" in calls[0][2]
+    assert server.SPOTIFY_REFRESH_TOKEN == "fresh"
+    assert saved_refresh_token(server) == "fresh"
+    # Usable immediately, without a restart or another refresh.
+    assert server._spotify_access_token() == "acc"
+
+
+def test_auth_exchange_rejection_keeps_the_old_token(creds, client, monkeypatch):
+    server = creds
+    fake_token_endpoint(monkeypatch, server,
+                        {"error": "invalid_grant", "error_description": "Invalid authorization code"},
+                        status=400)
+    r = client.post("/auth/exchange", json={"code": "bogus"})
+    assert r.status_code == 502
+    assert r.get_json()["error"] == "Invalid authorization code"
+    assert server.SPOTIFY_REFRESH_TOKEN == "old-refresh"
+
+
+def test_auth_page_does_not_leak_the_client_secret(creds, client):
+    # Port 5005 is reachable from the whole LAN.
+    html = client.get("/auth").get_data(as_text=True)
+    assert "cid" in html
+    assert "top-secret" not in html
