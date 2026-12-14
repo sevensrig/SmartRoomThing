@@ -36,6 +36,31 @@ WEBAPP_DIR = os.path.join(SCRIPT_DIR, "car-thing-webapp")
 with open(PRESETS_PATH, "r") as f:
     CONFIG = json.load(f)
 
+# Serialises writes to presets.json: preset saves and Spotify token rotation can
+# land from different request threads at once.
+_CONFIG_WRITE_LOCK = threading.Lock()
+
+
+def _save_config():
+    """Write CONFIG back to presets.json atomically, keeping its permissions.
+
+    Written to a temp file and renamed over the original, so a crash or power
+    cut mid-write can never leave a truncated presets.json (it holds the speaker
+    IPs and every Spotify secret; losing it bricks the server).
+    """
+    with _CONFIG_WRITE_LOCK:
+        tmp = PRESETS_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(CONFIG, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, os.stat(PRESETS_PATH).st_mode & 0o777)
+        except OSError:
+            pass
+        os.replace(tmp, PRESETS_PATH)
+
 SPEAKERS = CONFIG["speakers"]
 PRESETS = CONFIG["presets"]
 SERVER_HOST = CONFIG.get("server_host", "0.0.0.0")
@@ -128,9 +153,13 @@ def add_cors_headers(response):
 # One-time Spotify OAuth helper, served on the Mac at /auth.
 #
 # The Car Thing has no keyboard, so we don't authorize on the device. Instead,
-# the user runs this page once on the Mac at http://127.0.0.1:5005/auth, clicks
-# "Authorize with Spotify", and the resulting refresh token is shown so it can be
-# pasted into car-thing-webapp/index.html as STORED_REFRESH_TOKEN.
+# open http://127.0.0.1:5005/auth on a computer (through `ssh -L 5005:localhost:5005`
+# to the Pi, since Spotify only allows plain-http redirects to 127.0.0.1), click
+# "Authorize with Spotify", and the server exchanges the returned code itself and
+# saves the refresh token to presets.json. Nothing to paste, nothing to restart.
+#
+# The exchange runs server-side so the client secret never reaches the browser:
+# port 5005 is open to the whole LAN, and the page used to embed the secret.
 #
 # The Spotify redirect URI is the root (http://127.0.0.1:5005/), so the OAuth
 # code lands back on "/" with ?code=...; serve_webapp() detects that and serves
@@ -166,17 +195,12 @@ AUTH_PAGE_TEMPLATE = """<!DOCTYPE html>
 <div id="error" class="hidden"></div>
 <script>
 var CLIENT_ID = '__CLIENT_ID__';
-var CLIENT_SECRET = '__CLIENT_SECRET__';
 var REDIRECT_URI = '__REDIRECT_URI__';
 var SCOPE = 'user-read-playback-state user-read-currently-playing user-modify-playback-state playlist-read-private playlist-read-collaborative';
 
 function qs(name){ return new URLSearchParams(location.search).get(name); }
 
 document.getElementById('go').onclick = function(){
-  // localStorage survives the full-page navigation to Spotify and back
-  // (sessionStorage does not, reliably).
-  localStorage.setItem('vp_client_id', CLIENT_ID);
-  localStorage.setItem('vp_client_secret', CLIENT_SECRET);
   var url = 'https://accounts.spotify.com/authorize'
     + '?response_type=code'
     + '&client_id=' + encodeURIComponent(CLIENT_ID)
@@ -186,45 +210,26 @@ document.getElementById('go').onclick = function(){
 };
 
 async function exchange(code){
-  var cid = localStorage.getItem('vp_client_id') || CLIENT_ID;
-  var csec = localStorage.getItem('vp_client_secret') || CLIENT_SECRET;
-  var body = new URLSearchParams();
-  body.set('grant_type', 'authorization_code');
-  body.set('code', code);
-  body.set('redirect_uri', REDIRECT_URI);
-  var basic = btoa(cid + ':' + csec);
   try {
-    var r = await fetch('https://accounts.spotify.com/api/token', {
+    var r = await fetch('/auth/exchange', {
       method: 'POST',
-      headers: { 'Authorization': 'Basic ' + basic,
-                 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString()
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: code })
     });
     var j = await r.json();
-    if (j.refresh_token) { showResult(j.refresh_token); }
-    else { showError(JSON.stringify(j, null, 2)); }
+    if (j.ok) { showResult(); }
+    else { showError(j.error || JSON.stringify(j, null, 2)); }
   } catch (e) { showError(String(e)); }
 }
 
-function showResult(rtok){
+function showResult(){
   document.getElementById('start').classList.add('hidden');
   var el = document.getElementById('result');
   el.classList.remove('hidden');
   el.innerHTML =
-      '<h2>Success! Your refresh token:</h2>'
-    + '<pre id="rtok"></pre>'
-    + '<button id="copy">Copy</button>'
-    + '<h3>Next steps</h3>'
-    + '<p>Paste this refresh token into <code class="inline">presets.json</code> '
-    + 'as <code class="inline">spotify_refresh_token</code>, then restart the server '
-    + '(reconnect the monitor, or '
-    + '<code class="inline">launchctl kickstart -k gui/$UID/com.volumepresets</code>).</p>'
-    + '<p>The token stays on your Mac — nothing needs to be pushed to the Car Thing.</p>';
-  document.getElementById('rtok').textContent = rtok;
-  document.getElementById('copy').onclick = function(){
-    navigator.clipboard.writeText(rtok);
-    this.textContent = 'Copied!';
-  };
+      '<h2>Done — Spotify is connected.</h2>'
+    + '<p>The server saved the new token and is using it already. The Car Thing '
+    + 'picks up what is playing within a few seconds. You can close this page.</p>';
   // Clear the ?code from the URL so a refresh doesn't retry a used code.
   history.replaceState(null, '', location.pathname);
 }
@@ -253,7 +258,6 @@ def _spotify_auth_page():
     html = (
         AUTH_PAGE_TEMPLATE
         .replace("__CLIENT_ID__", SPOTIFY_CLIENT_ID)
-        .replace("__CLIENT_SECRET__", SPOTIFY_CLIENT_SECRET)
         .replace("__REDIRECT_URI__", SPOTIFY_REDIRECT_URI)
     )
     resp = make_response(html)
@@ -264,6 +268,45 @@ def _spotify_auth_page():
 @app.route("/auth", methods=["GET"])
 def spotify_auth():
     return _spotify_auth_page()
+
+
+@app.route("/auth/exchange", methods=["POST"])
+def spotify_auth_exchange():
+    """Swap an OAuth code for tokens and adopt the refresh token.
+
+    Only a code Spotify just issued for this client and redirect URI yields a
+    token, so a stranger on the LAN can't plant one of their own here.
+    """
+    code = (request.get_json(silent=True) or {}).get("code", "")
+    if not code or not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
+        return jsonify({"ok": False, "error": "missing code or client credentials"}), 400
+    basic = base64.b64encode(
+        f"{SPOTIFY_CLIENT_ID}:{SPOTIFY_CLIENT_SECRET}".encode("utf-8")
+    ).decode("ascii")
+    try:
+        status, _, raw = _https(
+            "accounts.spotify.com", "POST", "/api/token",
+            headers={
+                "Authorization": "Basic " + basic,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body=urllib.parse.urlencode({
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": SPOTIFY_REDIRECT_URI,
+            }).encode("utf-8"),
+        )
+        j = json.loads(raw.decode("utf-8") or "{}")
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"token exchange failed: {e}"}), 502
+    if status != 200 or not j.get("refresh_token"):
+        detail = j.get("error_description") or j.get("error") or f"HTTP {status}"
+        print(f"[spotify] auth exchange failed: {detail}")
+        return jsonify({"ok": False, "error": detail}), 502
+    _store_refresh_token(j["refresh_token"], "issued by /auth")
+    _TOKEN_CACHE["access_token"] = j.get("access_token")
+    _TOKEN_CACHE["expires_at"] = time.time() + j.get("expires_in", 3600)
+    return jsonify({"ok": True})
 
 
 @app.route("/", defaults={"path": "index.html"})
@@ -376,10 +419,31 @@ def _spotify_access_token():
         j = json.loads(raw.decode("utf-8"))
         _TOKEN_CACHE["access_token"] = j["access_token"]
         _TOKEN_CACHE["expires_at"] = now + j.get("expires_in", 3600)
+        # Spotify may rotate the refresh token on any refresh. The old one keeps
+        # working for a while and is then revoked, so a server that ignores the
+        # new one dies days later with "invalid_grant: Refresh token revoked".
+        rotated = j.get("refresh_token")
+        if rotated and rotated != SPOTIFY_REFRESH_TOKEN:
+            _store_refresh_token(rotated, "rotated by Spotify")
         return _TOKEN_CACHE["access_token"]
     except Exception as e:
         print(f"[spotify] token refresh error: {e}")
     return None
+
+
+def _store_refresh_token(token, why):
+    """Adopt a new refresh token in memory and persist it to presets.json."""
+    global SPOTIFY_REFRESH_TOKEN, SPOTIFY_CONFIGURED
+    SPOTIFY_REFRESH_TOKEN = token
+    SPOTIFY_CONFIGURED = bool(SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET and token)
+    CONFIG["spotify_refresh_token"] = token
+    try:
+        _save_config()
+        print(f"[spotify] refresh token {why}; saved to presets.json")
+    except Exception as e:
+        # Still usable until restart; say loudly that it won't survive one.
+        print(f"[spotify] refresh token {why} but saving failed ({e}) — "
+              "it will be lost on restart")
 
 
 @app.route("/spotify/token", methods=["GET"])
@@ -888,9 +952,7 @@ def save_preset(preset_id):
     for key in SPEAKERS:
         PRESETS[preset_id][key] = round(float(STATE["volumes"].get(key, 0.0)), 4)
     try:
-        with open(PRESETS_PATH, "w") as f:
-            json.dump(CONFIG, f, indent=2)  # CONFIG["presets"] is PRESETS
-            f.write("\n")
+        _save_config()  # CONFIG["presets"] is PRESETS
     except Exception as e:
         print(f"[save_preset] write failed: {e}")
         return jsonify({"ok": False, "error": f"write failed: {e}"}), 500
